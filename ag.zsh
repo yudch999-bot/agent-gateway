@@ -56,12 +56,15 @@ _ag() {
       profile|profiles)
         compadd -X '操作' -- ls show add rm
         (( ${#ids} )) && compadd -X 'agent' -- $ids ;;
-      scan) compadd -X '选项' -- --json --register ;;
+      scan) compadd -X '选项' -- --json --register --yes --all ;;
+      add)
+        compadd -X '选项' -- --id --name --cmd --args --desc --tags --alias --cwd --install --env --update --resume --resume-session --sessions --group --auto
+        (( ${#ids} )) && compadd -X '已登记的 agent' -- $ids ;;
       edit) compadd -X '选项' -- --project ;;
       validate) compadd -X '选项' -- --json --strict ;;
       doctor) compadd -X '选项' -- --json --fix --dry-run --yes ;;
       repair) compadd -X '选项' -- --dry-run --yes ;;
-      edit|ls|scan|path) _files ;;
+      edit|ls|path) _files ;;
       *) _files ;;
     esac
   fi

@@ -8,8 +8,8 @@ ag — Agent Gateway
     ag cc               直接启动 Claude Code
     ag cc --resume      透传参数给它
     ag ls               列出全部（含安装状态）
-    ag add              向导式添加新 agent
-    ag scan             扫描 PATH，发现没登记的 agent
+    ag add [name]       自动识别并添加 / 向导式添加新 agent
+    ag scan             扫描 PATH 和常见安装目录，发现没登记的 agent
     ag doctor           体检
     ag repair           修复缺失的 agent（可预览、可确认）
     ag edit             手改注册表
@@ -72,7 +72,7 @@ STATE_DIR = os.path.dirname(REGISTRY)
 USAGE = os.path.join(STATE_DIR, "usage.jsonl")   # 追加写，每次启动记一条
 PINS = os.path.join(STATE_DIR, "pins.json")      # 置顶的短名
 
-VERSION = "1.14.0"
+VERSION = "1.15.0"
 
 # frecency：每次使用 +1 分，之后按半衰期衰减。
 # 14 天前的使用只剩一半权重 —— 常用来的一直在前面，偶尔用的会慢慢沉下去。
@@ -3301,64 +3301,154 @@ def cmd_stats(entries, args):
     return 0
 
 
+def _split_list(value):
+    return [x for x in (value or "").replace(",", " ").split() if x]
+
+
 def cmd_add(entries, args):
     import argparse
     ap = argparse.ArgumentParser(prog="ag add", add_help=True)
+    ap.add_argument("name", nargs="?", help="已安装的 agent 名（自动识别并登记）")
+    ap.add_argument("--auto", nargs="?", const=True, default=None, metavar="NAME",
+                    help="自动识别并登记（不带名字 = 登记全部未发现的）")
     ap.add_argument("--id"); ap.add_argument("--name"); ap.add_argument("--cmd")
-    ap.add_argument("--args", default=""); ap.add_argument("--desc", default="")
-    ap.add_argument("--tags", default=""); ap.add_argument("--alias", default="")
-    ap.add_argument("--cwd", default=""); ap.add_argument("--install", default="")
+    ap.add_argument("--args", default=None); ap.add_argument("--desc", default=None)
+    ap.add_argument("--tags", default=None); ap.add_argument("--alias", default=None)
+    ap.add_argument("--cwd", default=""); ap.add_argument("--install", default=None)
+    ap.add_argument("--update", default=None); ap.add_argument("--resume", default=None)
+    ap.add_argument("--resume-session", default=None)
+    ap.add_argument("--sessions", default=None); ap.add_argument("--group", default=None)
     ap.add_argument("--env", action="append", default=[])
     ns = ap.parse_args(args)
 
-    data = {}
+    if ns.id and (ns.name or ns.auto):
+        return die("--id 不能同时指定 <name> / --auto；手动登记请用：ag add --id X --cmd Y")
+
     if ns.id:
         data = dict(id=ns.id, name=ns.name or ns.id, cmd=ns.cmd or ns.id,
-                    args=ns.args.split(), desc=ns.desc,
-                    tags=[t for t in ns.tags.replace(",", " ").split() if t],
-                    alias=[a for a in ns.alias.replace(",", " ").split() if a],
-                    cwd=ns.cwd, install=ns.install,
+                    args=(ns.args or "").split(), desc=ns.desc or "",
+                    tags=_split_list(ns.tags), alias=_split_list(ns.alias),
+                    cwd=ns.cwd, install=ns.install or "",
                     env=dict(kv.split("=", 1) for kv in ns.env if "=" in kv))
-    else:
-        if not sys.stdin.isatty():
-            return die("非交互环境请用：ag add --id X --cmd Y [...]")
-        print(f"\n  {C['b']}添加新的 agent{C['r']}  {C['gry']}(回车用默认值，Ctrl-C 取消){C['r']}\n")
+        if ns.update:
+            data["update"] = ns.update
+        if ns.resume:
+            data["resume"] = _split_list(ns.resume)
+        if ns.resume_session:
+            data["resume_session"] = _split_list(ns.resume_session)
+        if ns.sessions:
+            data["sessions"] = ns.sessions
+        if ns.group:
+            data["group"] = ns.group
+        return _write_added_entries(entries, [Entry(data)], "ag add")
 
-        def ask(label, default="", hint=""):
-            tail = f" {C['gry']}[{default}]{C['r']}" if default else ""
-            extra = f"  {C['gry']}{hint}{C['r']}" if hint else ""
-            try:
-                v = input(f"  {C['cyn']}{label}{C['r']}{tail}{extra}: ").strip()
-            except EOFError:
-                return default
-            return v or default
+    target = ns.name
+    auto_all = ns.auto is True and not target
+    if isinstance(ns.auto, str):
+        if target and target != ns.auto:
+            return die("用法：ag add <name>（一次只能指定一个名字）")
+        target = ns.auto
+        auto_all = False
 
-        aid = ask("id（短名，如 cc）")
-        if not aid:
-            return die("id 不能为空")
-        if find_entry(entries, aid):
-            return die(f"「{aid}」已存在")
-        data["id"] = aid
-        data["name"] = ask("显示名", aid)
-        data["cmd"] = ask("可执行文件", aid, "（名字或绝对路径）")
-        data["args"] = ask("固定参数（空格分隔）", "").split()
-        data["desc"] = ask("一句话说明", "")
-        data["tags"] = [t for t in ask("标签（逗号或空格分隔）", "").replace(",", " ").split() if t]
-        data["alias"] = [a for a in ask("额外别名", "").replace(",", " ").split() if a]
-        data["install"] = ask("安装命令（可选）", "")
-        data["cwd"] = ask("启动目录（可选）", "")
+    if auto_all:
+        found = discover_agents(entries)
+        if not found:
+            print(f"  {C['grn']}✓ 没有发现未登记的 agent{C['r']}")
+            return 0
+        new_entries = [auto_entry_for(name, path, entries) for name, path in found]
+        return _write_added_entries(entries, new_entries, "ag add --auto")
 
-    e = Entry(data)
-    if find_entry(entries, e.id):
-        return die(f"「{e.id}」已存在，先 ag rm {e.id}")
-    if not shutil.which(e.cmd) and not os.path.exists(os.path.expanduser(e.cmd)):
-        print(f"  {C['yel']}! 警告：{e.cmd} 现在不在 PATH 上（先登记也行，装好了就能用）{C['r']}")
+    if target:
+        existing = find_entry(entries, target)
+        if existing:
+            print(f"  {C['grn']}✓ 已登记{C['r']} {C['b']}{existing.id}{C['r']} → "
+                  f"{' '.join(existing.argv())}  {C['gry']}（无需重复添加）{C['r']}")
+            return 0
+        hit = resolve_agent_target(entries, target)
+        if not hit:
+            return die(f"没找到可执行文件「{target}」。先确认已安装并在 PATH 上；"
+                       f"也可以手动登记：ag add --id {target} --cmd /path/to/{target}")
+        e = auto_entry_for(hit[0], hit[1], entries)
+        existing = find_entry(entries, e.id)
+        if existing:
+            print(f"  {C['grn']}✓ 已登记{C['r']} {C['b']}{existing.id}{C['r']} → "
+                  f"{' '.join(existing.argv())}  {C['gry']}（无需重复添加）{C['r']}")
+            return 0
+        return _write_added_entries(entries, [e], "ag add")
 
+    if not sys.stdin.isatty():
+        return die("非交互环境请用：ag add <name>（如 ag add agy）或 ag scan --register --yes；"
+                   "手动登记：ag add --id X --cmd Y [...]")
+
+    found = discover_agents(entries)
+    if found:
+        print(f"\n  {C['b']}发现 {len(found)} 个已安装但没登记的 agent：{C['r']}\n")
+        _print_found(found, entries)
+        try:
+            chosen = _prompt_choice(
+                found, "选择编号自动登记（空格分隔，a=全部，回车改为手动添加）")
+        except ValueError as exc:
+            return die(str(exc))
+        if chosen is None:
+            return 0
+        if chosen:
+            new_entries = [auto_entry_for(name, path, entries)
+                           for name, path in chosen]
+            return _write_added_entries(entries, new_entries, "ag add")
+        print(f"\n  {C['gry']}改为手动添加{C['r']}")
+
+    print(f"\n  {C['b']}添加新的 agent{C['r']}  {C['gry']}(回车用默认值，Ctrl-C 取消){C['r']}\n")
+
+    def ask(label, default="", hint=""):
+        tail = f" {C['gry']}[{default}]{C['r']}" if default else ""
+        extra = f"  {C['gry']}{hint}{C['r']}" if hint else ""
+        try:
+            v = input(f"  {C['cyn']}{label}{C['r']}{tail}{extra}: ").strip()
+        except EOFError:
+            return default
+        return v or default
+
+    aid = ask("id（短名，如 cc）")
+    if not aid:
+        return die("id 不能为空")
+    if find_entry(entries, aid):
+        return die(f"「{aid}」已存在")
+    data = {"id": aid}
+    data["name"] = ask("显示名", aid)
+    data["cmd"] = ask("可执行文件", aid, "（名字或绝对路径）")
+    data["args"] = ask("固定参数（空格分隔）", "").split()
+    data["desc"] = ask("一句话说明", "")
+    data["tags"] = [t for t in ask("标签（逗号或空格分隔）", "").replace(",", " ").split() if t]
+    data["alias"] = [a for a in ask("额外别名", "").replace(",", " ").split() if a]
+    data["install"] = ask("安装命令（可选）", "")
+    data["cwd"] = ask("启动目录（可选）", "")
+    return _write_added_entries(entries, [Entry(data)], "ag add")
+
+
+def _write_added_entries(entries, new_entries, source):
+    single = len(new_entries) == 1
+    if single:
+        e = new_entries[0]
+        if find_entry(entries, e.id):
+            return die(f"「{e.id}」已存在，先 ag rm {e.id}")
+        if not shutil.which(e.cmd) and not os.path.exists(os.path.expanduser(e.cmd)):
+            print(f"  {C['yel']}! 警告：{e.cmd} 现在不在 PATH 上（先登记也行，装好了就能用）{C['r']}")
+    if os.path.exists(REGISTRY):
+        backup_registry()
     with open(REGISTRY, "a", encoding="utf-8") as f:
-        f.write("\n# ── 由 `ag add` 添加 ──\n" + render_toml(e))
-
-    print(f"  {C['grn']}✓ 已添加{C['r']} {C['b']}{e.id}{C['r']} → {' '.join(e.argv())}")
-    print(f"  {C['gry']}立刻可用： ag {e.id}{C['r']}\n")
+        for e in new_entries:
+            f.write(f"\n# ── 由 `{source}` 添加 ──\n" + render_toml(e))
+    if single:
+        e = new_entries[0]
+        print(f"  {C['grn']}✓ 已添加{C['r']} {C['b']}{e.id}{C['r']} → {' '.join(e.argv())}")
+        print(f"  {C['gry']}立刻可用： ag {e.id}{C['r']}\n")
+    else:
+        print(f"\n  {C['grn']}✓ 已登记 {len(new_entries)} 个{C['r']}："
+              f"{C['b']}{'、'.join(e.id for e in new_entries)}{C['r']}")
+        for e in new_entries:
+            print(f"  {C['gry']}·{C['r']} {C['b']}{pad(e.id, 14)}{C['r']} "
+                  f"{e.name}  {C['gry']}{e.cmd}{C['r']}")
+        print()
     return 0
 
 
@@ -3718,85 +3808,450 @@ KNOWN_AGENTS = """
 claude codex gemini grok opencode openclaw hermes hermes-agent pi omp prime-agent jcode
 kimi goose omx omc mcode codewhale dsh dsh-tui cursor-agent qwen amp aider cline crush
 continue goose-cli copilot charm opencode-ai clawdhub clawhub agent-browser cua-driver
-qwen-code iflow roo-cline kilo codebuff warp oz
+qwen-code iflow roo-cline kilo codebuff warp oz agy muse omo codebuddy zcode atomcode
 """.split()
+
+# 已知 agent 的元数据：自动登记时不用再手填显示名、分组、续聊参数等。
+# 键是可执行文件名；没收录的已安装工具仍可用 `ag scan` / `ag add <name>` 登记，
+# 只是会落到「自动发现」分组。
+KNOWN_AGENT_META = {
+    "claude": dict(id="cc", name="Claude Code", desc="Anthropic 官方 CLI",
+                   tags=["anthropic", "official"], alias=["claude"],
+                   resume=["--resume"], sessions="~/.claude/projects",
+                   install="curl -fsSL https://claude.ai/install.sh | bash",
+                   group="原厂 CLI"),
+    "codex": dict(id="codex", name="Codex CLI", desc="OpenAI 官方 CLI",
+                  tags=["openai", "official"], resume=["resume"],
+                  sessions="~/.codex/sessions",
+                  install="npm i -g @openai/codex@latest", group="原厂 CLI"),
+    "gemini": dict(id="gemini", name="Gemini CLI", desc="Google 官方 CLI",
+                   tags=["google", "official"], resume=["--resume"],
+                   sessions="~/.gemini/tmp",
+                   install="npm i -g @google/gemini-cli@latest", group="原厂 CLI"),
+    "grok": dict(id="grok", name="Grok Build", desc="xAI Grok 编码 TUI",
+                 tags=["xai", "grok"], resume=["--resume"],
+                 install="npm i -g @xai-official/grok@latest", group="原厂 CLI"),
+    "opencode": dict(id="oc", name="OpenCode", desc="开源终端编码 agent",
+                     tags=["opensource", "tui"], alias=["opencode"],
+                     resume=["--continue"],
+                     install="curl -fsSL https://opencode.ai/install | bash",
+                     group="原厂 CLI"),
+    "dsh-tui": dict(id="d", name="DeepSeek Harness", desc="DeepSeek 官方 harness TUI",
+                    tags=["deepseek", "official"], alias=["dsh"],
+                    resume=["--resume"], install="npm i -g @deepseek-ai/dsh",
+                    group="原厂 CLI"),
+    "hermes": dict(id="h", name="Hermes Agent", desc="NousResearch Hermes agent",
+                   tags=["hermes"], alias=["hermes"], resume=["--continue"],
+                   install="curl -fsSL https://raw.githubusercontent.com/NousResearch/"
+                           "hermes-agent/main/scripts/install.sh | bash",
+                   group="Hermes"),
+    "kimi": dict(id="kimi", name="Kimi Code", desc="Moonshot Kimi 编码 CLI",
+                 tags=["moonshot", "kimi"], resume=["--session"],
+                 install="curl -LsSf https://code.kimi.com/install.sh | bash",
+                 group="增强 / 轻量"),
+    "mcode": dict(id="mcode", name="MiniMax Code", desc="MiniMax 编码 CLI",
+                  tags=["minimax"], resume=["--session"],
+                  install="curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash",
+                  group="原厂 CLI"),
+    "atomcode": dict(id="atomcode", name="AtomCode",
+                     desc="AtomGit 开源 Rust 编码 agent（Claude Code 平替）",
+                     tags=["atomgit", "opensource", "rust"], resume=["resume"],
+                     sessions="~/.atomcode/sessions",
+                     install="curl -fsSL https://raw.atomgit.com/atomgit_atomcode/"
+                             "atomcode/raw/main/scripts/install.sh | sh",
+                     update="atomcode upgrade", group="原厂 CLI"),
+    "agy": dict(id="agy", name="Antigravity CLI", desc="Google Antigravity CLI",
+                tags=["google", "antigravity"], alias=["antigravity"],
+                group="原厂 CLI"),
+    "muse": dict(id="muse", name="Muse Code", desc="Muse Code 交互式终端编码 agent",
+                 tags=["muse", "coding", "official"], group="原厂 CLI"),
+    "omo": dict(id="omo", name="Oh My OpenAgent",
+                desc="OmO 独立 CLI（opencode 系增强）",
+                tags=["opencode", "wrapper", "omo"], resume=["--resume"],
+                sessions="~/.omo/agent/sessions", install="npm i -g omo-ai",
+                update="npm i -g omo-ai@latest", group="增强 / 轻量"),
+    "omx": dict(id="omx", name="Oh My Codex", desc="Codex 增强封装",
+                tags=["codex", "wrapper"], resume=["resume"],
+                install="npm install -g oh-my-codex", group="增强 / 轻量"),
+    "omc": dict(id="omc", name="Oh My ClaudeCode",
+                desc="Claude Code 增强封装 (sisyphus)",
+                tags=["claude", "wrapper"],
+                install="npm i -g oh-my-claude-sisyphus@latest", group="增强 / 轻量"),
+    "pi": dict(id="pi", name="Pi", desc="@earendil-works/pi-coding-agent",
+               tags=["pi"], install="npm i -g @earendil-works/pi-coding-agent@latest",
+               group="增强 / 轻量"),
+    "omp": dict(id="omp", name="Oh My Pi", desc="Pi 的增强版", tags=["pi", "omp"],
+                resume=["--resume"], install="curl -fsSL https://omp.sh/install | sh",
+                group="增强 / 轻量"),
+    "prime-agent": dict(id="pa", name="Prime Agent", desc="PrimeIntellect agent",
+                        tags=["prime"], alias=["prime-agent"], resume=["--resume"],
+                        install="curl -fsSL https://app.primeintellect.ai/"
+                                "prime-agent/install.sh | sh",
+                        group="增强 / 轻量"),
+    "jcode": dict(id="j", name="JCode", desc="jcode.sh", tags=["jcode"],
+                  alias=["jcode"], sessions="~/.jcode/sessions",
+                  install="curl -fsSL https://jcode.sh/install | bash",
+                  group="增强 / 轻量"),
+    "goose": dict(id="goose", name="Goose", desc="Block/aaif 开源 agent",
+                  tags=["goose", "opensource"], resume=["session", "--resume"],
+                  install="curl -fsSL https://github.com/aaif-goose/goose/releases/"
+                          "download/stable/download_cli.sh | bash",
+                  group="增强 / 轻量"),
+    "codebuddy": dict(id="cb", name="CodeBuddy Code", desc="腾讯 CodeBuddy Code CLI",
+                      tags=["tencent", "codebuddy"], alias=["cbc"],
+                      resume=["--resume"], sessions="~/.codebuddy/projects",
+                      install="npm i -g @tencent-ai/codebuddy-code",
+                      update="npm i -g @tencent-ai/codebuddy-code@latest",
+                      group="原厂 CLI"),
+    "qwen": dict(id="qw", name="Qwen Code", desc="阿里 Qwen Code CLI",
+                 tags=["alibaba", "qwen"], alias=["qwen"], resume=["--resume"],
+                 sessions="~/.qwen/projects",
+                 install="npm i -g @qwen-code/qwen-code",
+                 update="npm i -g @qwen-code/qwen-code@latest", group="原厂 CLI"),
+    "crush": dict(id="crush", name="Crush", desc="Charm 出品的终端 AI agent",
+                  tags=["charm", "glamour"], resume=["--continue"],
+                  install="npm i -g @charmland/crush",
+                  update="npm i -g @charmland/crush@latest", group="原厂 CLI"),
+    "zcode": dict(id="zcode", name="ZCode", desc="Z.AI ZCode agent 终端客户端",
+                  tags=["zai", "glm", "zcode"], alias=["zc"],
+                  resume=["--continue"], install="npm i -g zcode-app-cli",
+                  update="npm i -g zcode-app-cli@latest", group="原厂 CLI"),
+    "copilot": dict(id="copilot", name="GitHub Copilot CLI",
+                    desc="GitHub 官方 Copilot CLI", tags=["github", "copilot"],
+                    resume=["--resume"], install="npm i -g @github/copilot",
+                    update="copilot update", group="原厂 CLI"),
+    "cline": dict(id="cline", name="Cline", desc="Cline 官方终端 agent",
+                  tags=["cline"], args=["--tui"], sessions="~/.cline/data/sessions",
+                  install="npm i -g cline", group="原厂 CLI"),
+    "codewhale": dict(id="cw", name="CodeWhale", desc="codewhale.net",
+                      tags=["codewhale"], alias=["codewhale"], resume=["resume"],
+                      install="curl -fsSL https://codewhale.net/install.sh | sh",
+                      group="增强 / 轻量"),
+    "cursor-agent": dict(id="cursor-agent", name="Cursor Agent",
+                         desc="Cursor 官方终端 agent",
+                         tags=["cursor"], alias=["agent"]),
+    "aider": dict(id="aider", name="Aider",
+                  desc="AI pair programming in your terminal",
+                  tags=["aider", "opensource"]),
+    "clawhub": dict(id="clawhub", name="ClawHub",
+                    desc="ClawHub 技能仓库命令行工具",
+                    tags=["clawhub", "skills"], alias=["clawdhub"]),
+    "agent-browser": dict(id="agent-browser", name="Agent Browser",
+                          desc="给编码 agent 用的浏览器自动化 CLI",
+                          tags=["browser", "automation"]),
+    "cua-driver": dict(id="cua-driver", name="CUA Driver",
+                       desc="Computer Use 原生驱动",
+                       tags=["computer-use", "driver"]),
+}
+
+# 指向同一个 agent 的别名可执行文件名 → 规范名（KEY）。
+KNOWN_AGENT_ALIASES = {
+    "agent": "cursor-agent",
+    "codebuddy-code": "codebuddy",
+    "cbc": "codebuddy",
+    "oh-my-claudecode": "omc",
+    "dst": "dsh-tui",
+    "dsh": "dsh-tui",
+    "hermes-agent": "hermes",
+    "clawdhub": "clawhub",
+    "opencode-ai": "opencode",
+    "qwen-code": "qwen",
+}
+
+SCAN_SKIP_NAMES = set("""
+ag node npm npx corepack bun bunx uv uvx python python2 python3 pip pip3 pipx poetry
+ruff ruby gem go cargo rustc java javac deno pnpm yarn git gh curl wget ssh zsh bash sh
+fish tmux vim nvim code make cmake gcc clang docker kubectl helm terraform aws gcloud az
+""".split())
+SCAN_SKIP_SUFFIXES = (".sh", ".py", ".bak", ".tmp", ".old", ".orig", "~")
+
+
+def _canonical_agent_name(name):
+    k = name.lower()
+    return KNOWN_AGENT_ALIASES.get(k, k)
+
+
+def _lookup_names():
+    names = list(KNOWN_AGENT_META)
+    for n in KNOWN_AGENTS:
+        if n not in names:
+            names.append(n)
+    for a in KNOWN_AGENT_ALIASES:
+        if a not in names:
+            names.append(a)
+    return names
+
+
+def _scan_name_ok(name):
+    if not name or name.startswith("."):
+        return False
+    low = name.lower()
+    if low in SCAN_SKIP_NAMES:
+        return False
+    if name.endswith(SCAN_SKIP_SUFFIXES):
+        return False
+    if re.search(r"-\d+\.\d+", name):
+        return False
+    if re.match(r"^(python|node|ruby|perl|php)\d*(\.\d+)?$", low):
+        return False
+    return True
+
+
+def _agent_usable_file(path):
+    try:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _realpath(path):
+    try:
+        return os.path.realpath(os.path.expanduser(path))
+    except OSError:
+        return path
+
+
+def scan_dirs():
+    """常见安装目录：只按已知 agent 白名单匹配，避免扫进系统命令。"""
+    home = os.path.expanduser("~")
+    dirs = []
+
+    def add(d):
+        try:
+            d = os.path.abspath(os.path.expanduser(d))
+        except OSError:
+            return
+        if d not in dirs and os.path.isdir(d):
+            dirs.append(d)
+
+    for d in (os.path.join(home, ".local", "bin"),
+              os.path.join(home, ".npm-global", "bin"),
+              os.path.join(home, ".bun", "bin"),
+              os.path.join(home, ".hermes", "node", "bin"),
+              os.path.join(home, ".npm", "bin"),
+              os.path.join(home, "bin"),
+              "/usr/local/bin", "/opt/homebrew/bin"):
+        add(d)
+    nvm = os.path.join(home, ".nvm", "versions", "node")
+    try:
+        versions = sorted(os.listdir(nvm), reverse=True)
+    except OSError:
+        versions = []
+    for ver in versions:
+        add(os.path.join(nvm, ver, "bin"))
+    for p in os.environ.get("PATH", "").split(os.pathsep):
+        if not p:
+            continue
+        ap = os.path.abspath(os.path.expanduser(p))
+        if ap in ("/usr/bin", "/bin", "/sbin", "/usr/sbin"):
+            continue
+        if "/.codex/" in ap + "/":
+            continue
+        add(ap)
+    return dirs
+
+
+def registered_agent_index(entries):
+    """已登记 agent 的 id / alias / cmd 名 / 可执行文件真实路径。"""
+    ids, paths = set(), set()
+    for e in entries:
+        ids.update(a.lower() for a in e.all_ids)
+        if not e.cmd:
+            continue
+        cmd = os.path.expanduser(e.cmd)
+        ids.add(e.cmd.lower())
+        if "/" in e.cmd or os.path.exists(cmd):
+            ids.add(os.path.basename(cmd).lower())
+            paths.add(_realpath(cmd))
+            paths.add(_realpath(e.resolved() or cmd))
+        else:
+            p = shutil.which(e.cmd)
+            if p:
+                ids.add(os.path.basename(p).lower())
+                paths.add(_realpath(p))
+            r = e.resolved()
+            if r:
+                paths.add(_realpath(r))
+    return ids, paths
+
+
+def discover_agents(entries):
+    """找出已安装但还没登记的 agent，返回 [(规范名, 可执行路径), ...]。"""
+    taken_ids, taken_paths = registered_agent_index(entries)
+    allowed = set(_lookup_names())
+    found, seen_real = {}, set()
+
+    def consider(raw_name, path, from_fs):
+        if not path or not _scan_name_ok(raw_name):
+            return
+        if from_fs and not _agent_usable_file(path):
+            return
+        canonical = _canonical_agent_name(raw_name)
+        if canonical not in allowed and raw_name not in allowed:
+            return
+        meta = KNOWN_AGENT_META.get(canonical, {})
+        meta_id = str(meta.get("id") or canonical).lower()
+        aliases = [str(a).lower() for a in meta.get("alias", [])]
+        if canonical in taken_ids or raw_name.lower() in taken_ids \
+                or meta_id in taken_ids or any(a in taken_ids for a in aliases):
+            return
+        real = _realpath(path)
+        if real in taken_paths or real in seen_real:
+            prev = found.get(canonical)
+            if prev is not None and os.path.basename(prev) != canonical \
+                    and os.path.basename(path) == canonical:
+                found[canonical] = path
+            return
+        prev = found.get(canonical)
+        if prev is None or (os.path.basename(prev) != canonical
+                            and os.path.basename(path) == canonical):
+            found[canonical] = path
+            seen_real.add(real)
+
+    for name in _lookup_names():
+        if "/" in name:
+            continue
+        consider(name, shutil.which(name), from_fs=False)
+    for d in scan_dirs():
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in names:
+            if name.lower() not in allowed and name not in allowed:
+                continue
+            consider(name, os.path.join(d, name), from_fs=True)
+    return list(found.items())
+
+
+def auto_entry_for(name, path, entries=None):
+    """按已知元数据 + 实际路径生成待登记的 Entry。"""
+    meta = KNOWN_AGENT_META.get(name, {})
+    aid = str(meta.get("id") or name)
+    aliases = [str(a) for a in meta.get("alias", [])]
+    if name != aid and name not in aliases:
+        aliases.append(name)
+    tags = [str(t) for t in meta.get("tags", [])]
+    if "auto" not in tags:
+        tags.append("auto")
+    data = dict(
+        id=aid,
+        name=str(meta.get("name") or name),
+        cmd=path,
+        desc=str(meta.get("desc") or "PATH 自动发现"),
+        tags=tags,
+        alias=aliases,
+        group=str(meta.get("group") or "自动发现"),
+    )
+    for key in ("args", "env", "cwd", "install", "update", "resume",
+                "resume_session", "sessions"):
+        if meta.get(key):
+            data[key] = list(meta[key]) if isinstance(meta[key], list) else meta[key]
+    if entries is not None and aliases:
+        taken = {a.lower() for e in entries for a in e.all_ids}
+        taken.add(aid.lower())
+        data["alias"] = [a for a in aliases if a.lower() not in taken]
+    return Entry(data)
+
+
+def resolve_agent_target(entries, target):
+    """把 `ag add <name>` 的名字解析成 (规范名, 路径)；找不到返回 None。"""
+    raw = (target or "").strip()
+    if not raw:
+        return None
+    key = os.path.basename(raw).lower() if "/" in raw else raw.lower()
+    canonical = _canonical_agent_name(key)
+    for name, path in discover_agents(entries):
+        meta = KNOWN_AGENT_META.get(name, {})
+        meta_id = str(meta.get("id") or name).lower()
+        aliases = [str(a).lower() for a in meta.get("alias", [])]
+        known = {name.lower(), meta_id, _canonical_agent_name(name)}
+        if key in known or canonical in known or key in aliases:
+            return name, path
+    if "/" in raw:
+        p = os.path.abspath(os.path.expanduser(raw))
+        if _agent_usable_file(p):
+            return _canonical_agent_name(os.path.basename(p)), p
+    p = shutil.which(raw)
+    if p:
+        return _canonical_agent_name(key), p
+    return None
+
+
+def _print_found(found, entries):
+    for i, (name, p) in enumerate(found, 1):
+        e = auto_entry_for(name, p, entries)
+        label = name if e.id == name else f"{name} → {e.id}"
+        print(f"  {C['grn']}{i:>2}.{C['r']} {C['b']}{pad(label, 22)}{C['r']} "
+              f"{C['gry']}{p}{C['r']}")
+
+
+def _prompt_choice(found, hint="选择编号（空格分隔，a=全部，回车取消）"):
+    try:
+        ans = input(f"\n  {C['b']}{hint}{C['r']} ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    if not ans:
+        return []
+    if ans.lower() in ("a", "all", "*"):
+        return list(found)
+    chosen, bad = [], []
+    for tok in ans.replace(",", " ").split():
+        if not tok.isdigit() or not (1 <= int(tok) <= len(found)):
+            bad.append(tok)
+            continue
+        chosen.append(found[int(tok) - 1])
+    if bad:
+        raise ValueError("无效编号：" + "、".join(bad))
+    return list(dict.fromkeys(chosen))
 
 
 def cmd_scan(entries, args):
     as_json = "--json" in args
     register = "--register" in args
-    unknown = [a for a in args if a not in ("--json", "--register")]
-    if unknown or (as_json and register):
-        return die("用法：ag scan [--json | --register]")
-    registered = set()
-    for e in entries:
-        registered.add(e.cmd)
-        for a in e.all_ids:
-            registered.add(a)
-    found = []
-    seen = set()
-    for name in KNOWN_AGENTS:
-        if name in seen or name in registered:
-            continue
-        p = shutil.which(name)
-        if p:
-            seen.add(name)
-            found.append((name, p))
+    yes = "--yes" in args or "--all" in args
+    unknown = [a for a in args
+               if a not in ("--json", "--register", "--yes", "--all")]
+    if unknown or (as_json and (register or yes)):
+        return die("用法：ag scan [--json | --register [--yes|--all]]")
+    found = discover_agents(entries)
+    if as_json:
+        if not found:
+            print("[]")
+            return 0
+        payload = []
+        for name, path in found:
+            e = auto_entry_for(name, path, entries)
+            payload.append({"id": e.id, "name": e.name, "cmd": path, "path": path})
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
     if not found:
         print(f"  {C['grn']}✓ 没有发现未登记的 agent{C['r']}")
         return 0
 
-    if as_json:
-        print(json.dumps([{"id": name, "cmd": path, "path": path}
-                          for name, path in found],
-                         ensure_ascii=False, indent=2))
-        return 0
-
     print(f"\n  {C['b']}发现 {len(found)} 个已安装但没登记的 agent：{C['r']}\n")
-    for i, (name, p) in enumerate(found, 1):
-        print(f"  {C['grn']}{i:>2}.{C['r']} {C['b']}{pad(name, 16)}{C['r']} "
-              f"{C['gry']}{p}{C['r']}")
-    if register:
+    _print_found(found, entries)
+    if yes:
+        chosen = found
+    elif register:
         if not sys.stdin.isatty():
-            return die("非交互环境请用 ag scan --json，再手动 ag add")
+            return die("非交互环境请用：ag scan --register --yes"
+                       "（或 ag scan --json，再 ag add <name>）")
         try:
-            ans = input(f"\n  {C['b']}选择编号（空格分隔，a=全部，回车取消）"
-                        f"{C['r']} ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return 0
-        if not ans:
+            chosen = _prompt_choice(found)
+        except ValueError as exc:
+            return die(str(exc))
+        if not chosen:
             print(f"  {C['gry']}已取消{C['r']}")
             return 0
-        if ans.lower() in ("a", "all", "*"):
-            chosen = found
-        else:
-            chosen, bad = [], []
-            for tok in ans.replace(",", " ").split():
-                if not tok.isdigit() or not (1 <= int(tok) <= len(found)):
-                    bad.append(tok)
-                    continue
-                chosen.append(found[int(tok) - 1])
-            if bad:
-                return die("无效编号：" + "、".join(bad))
-            chosen = list(dict.fromkeys(chosen))
-        if not chosen:
-            return 0
-        blocks = []
-        for name, path in chosen:
-            e = Entry(dict(id=name, name=name, cmd=path,
-                           desc="PATH 自动发现", tags=["auto"],
-                           group="自动发现"))
-            blocks.append("\n# ── 由 `ag scan --register` 添加 ──\n"
-                          + render_toml(e))
-        backup_registry()
-        with open(REGISTRY, "a", encoding="utf-8") as f:
-            f.write("".join(blocks))
-        print(f"\n  {C['grn']}✓ 已登记 {len(chosen)} 个{C['r']}："
-              f"{C['b']}{'、'.join(name for name, _ in chosen)}{C['r']}")
+    else:
+        print(f"\n  {C['gry']}登记它：  ag add {found[0][0]}"
+              f"    （或 ag scan --register --yes 全部登记）{C['r']}\n")
         return 0
-    print(f"\n  {C['gry']}登记它：  ag add --id {found[0][0]} --cmd {found[0][1]}{C['r']}\n")
-    return 0
+    new_entries = [auto_entry_for(name, path, entries) for name, path in chosen]
+    return _write_added_entries(entries, new_entries, "ag scan --register")
 
 
 RESERVED_COMMANDS = set("""
@@ -4339,15 +4794,18 @@ def usage():
     ag ls [--all]         列出全部（--all 含隐藏项）
     ag ls --json          机器可读，方便接别的脚本
     ag init               在当前目录创建 .ag.toml 项目覆盖
-    ag add                向导式添加新 agent
+    ag add <name>         自动识别已安装的 agent 并登记（元数据自动补全）
+    ag add --auto         自动登记所有未登记的已知 agent
+    ag add                向导式添加（先列出发现项，可选编号自动登记）
     ag add --id x --cmd y --desc "..." --tags a,b --install "..."
     ag profile ls         列出 agent profiles（如 cc@work）
     ag profile add --agent cc --id work --args "--model ..."
     ag profile rm cc@work 删除 profile
     ag rm <id> [id...]   删除（可一次删多条，注释保留）
     ag edit               用 $EDITOR 打开注册表（--project 编辑 .ag.toml）
-    ag scan               扫描 PATH，发现装了但没登记的 agent
+    ag scan               扫描 PATH 和常见安装目录，发现装了但没登记的 agent
     ag scan --register    交互选择并登记
+    ag scan --register --yes  不用选择，全部自动登记（--all 同义）
     ag validate           静态检查注册表（--json / --strict）
     ag doctor             体检：哪些能跑、哪些缺
     ag doctor --json      机器可读的体检结果
