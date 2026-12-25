@@ -176,14 +176,18 @@ ag deepseek    →  d
 |---|---|
 | `ag ls` | 列出全部（`--all` 含隐藏项，`--json` 机器可读） |
 | **`ag init`** | **在当前项目创建 `.ag.toml` 覆盖** |
-| `ag add` | 向导式添加 |
+| **`ag add <name>`** | **自动识别已安装的 agent 并登记**（补全显示名/标签/别名/续聊等元数据） |
+| `ag add --auto` | 自动登记所有未登记的已知 agent |
+| `ag add` | 交互式：先列出发现项，可多选编号或 `a` 全部；回车改为手动向导 |
+| `ag add --id X --cmd Y ...` | 手动一行登记（支持 `--group` / `--resume` / `--sessions` / `--update` 等字段） |
 | **`ag profile ls`** | **列出 agent profiles（`cc@work`）** |
 | `ag profile add` | 添加 profile（参数 / env / cwd 预设） |
 | `ag profile rm` | 删除 profile |
 | `ag rm <id>` | 删除（保留注释，自动备份） |
 | `ag edit` | 用 `$EDITOR` 打开注册表（`--project` 编辑项目配置） |
-| `ag scan` | 扫描 `PATH`，找出装了但没登记的 |
+| `ag scan` | 扫描 `PATH` 和常见安装目录，找出装了但没登记的 |
 | **`ag scan --register`** | **交互多选，直接写入注册表** |
+| `ag scan --register --yes` | 非交互批量登记全部（`--all` 同义） |
 | `ag scan --json` | 机器可读的未登记清单 |
 | **`ag validate`** | **静态检查注册表：重复 id/alias、保留名冲突、坏路径、team 引用** |
 | `ag validate --json` | 机器可读的检查结果 |
@@ -564,18 +568,27 @@ sessions = "~/.youragent/sessions"
 
 ## 加自己的 agent
 
-### 向导
+### 自动识别（最省事）
 
 ```bash
-ag add
+ag add agy       # 已安装的 agent：自动找路径，补全元数据后登记
+ag add --auto    # 一键登记所有已安装但未登记的已知 agent
+ag add           # 交互式：列出发现项，可多选编号或 a 全部；回车改为手动向导
 ```
 
-### 一行
+`ag` 认识 40 多个常见 agent（含 `agy` / Antigravity CLI、`muse`、`cursor-agent`、`qwen`、`aider` 等），
+会从 `PATH` 和 `~/.local/bin` 等常见安装目录扫描；已经在注册表里的不会重复登记。
+自动登记前会备份注册表；交互中途取消不会写入任何内容。
+
+### 一行手动登记
 
 ```bash
 ag add --id myagent --cmd myagent --name "My Agent" \
         --desc "干什么的" --tags "自研,内部" --alias ma
 ```
+
+也支持 `--group` / `--resume` / `--resume-session` / `--sessions` / `--update`；
+参数值含横线或空格时用等号形式，如 `--resume=--resume`。
 
 ### 直接改注册表
 

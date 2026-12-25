@@ -514,29 +514,34 @@ check("帮助面板里不会误启动", "launched" not in got)
 
 say()
 say("14) 子命令：pin / unpin / last / stats")
-def runcmd_err(args):
+def runcmd_err(args, stdin=None):
     """跟 runcmd 一样，但把 stderr 也返回 —— 用于检查提示信息。"""
     buf, err = io.StringIO(), io.StringIO()
-    saved = ag.sys.stdout, ag.sys.stderr, ag.sys.argv
+    saved = ag.sys.stdout, ag.sys.stderr, ag.sys.argv, ag.sys.stdin
     ag.sys.stdout, ag.sys.stderr = buf, err
     ag.sys.argv = ["ag", *args]
+    if stdin is not None:
+        ag.sys.stdin = stdin
     try:
         rc = ag.main(ag.sys.argv)
     finally:
-        ag.sys.stdout, ag.sys.stderr, ag.sys.argv = saved
+        ag.sys.stdout, ag.sys.stderr, ag.sys.argv, ag.sys.stdin = saved
     return rc, buf.getvalue(), err.getvalue()
 
 
-def runcmd(args, expect_rc=None):
+def runcmd(args, expect_rc=None, stdin=None):
     buf, err = io.StringIO(), io.StringIO()
-    saved = ag.sys.stdout, ag.sys.stderr, ag.sys.argv
+    saved = ag.sys.stdout, ag.sys.stderr, ag.sys.argv, ag.sys.stdin
     ag.sys.stdout, ag.sys.stderr = buf, err
     ag.sys.argv = ["ag", *args]
+    if stdin is not None:
+        ag.sys.stdin = stdin
     try:
         rc = ag.main(ag.sys.argv)
     finally:
         ag.sys.stdout, ag.sys.stderr = saved[0], saved[1]
         ag.sys.argv = saved[2]
+        ag.sys.stdin = saved[3]
     return rc, buf.getvalue()
 
 rc, o = runcmd(["pin", "cc", "oc"])
@@ -705,19 +710,41 @@ SCAN_REG = os.path.join(SCAN_DIR, "registry.toml")
 with open(SCAN_REG, "w", encoding="utf-8") as f:
     f.write('[[agent]]\nid = "cc"\ncmd = "echo"\n')
 saved_reg = ag.REGISTRY
-saved_which = ag.shutil.which
+saved_shutil = ag.shutil
+saved_scan_dirs = ag.scan_dirs
 class TtyInput(io.StringIO):
     def isatty(self):
         return True
+
+
+def fake_shutil(**which):
+    return types.SimpleNamespace(
+        get_terminal_size=_real_shutil.get_terminal_size,
+        which=lambda name: which.get(name),
+        copy2=_real_shutil.copy2,
+    )
+
+
+def fresh_registry(prefix, content='[[agent]]\nid = "cc"\ncmd = "echo"\n'):
+    d = tempfile.mkdtemp(prefix=prefix)
+    p = os.path.join(d, "registry.toml")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(content)
+    return d, p
+
+
 ag.REGISTRY = SCAN_REG
-ag.shutil.which = lambda name: f"/fake/bin/{name}" \
-    if name in ("cursor-agent", "aider") else None
+ag.shutil = fake_shutil(**{"cursor-agent": "/fake/bin/cursor-agent",
+                           "aider": "/fake/bin/aider"})
+ag.scan_dirs = lambda: []
 try:
     rc, o = runcmd(["scan", "--json"])
     data = json.loads(o)
     check("scan --json 输出未登记清单",
           rc == 0 and {x["id"] for x in data} == {"cursor-agent", "aider"},
           o[:300])
+    check("scan --json 带显示名",
+          all(x.get("name") for x in data), o[:300])
 
     saved_stdin = ag.sys.stdin
     ag.sys.stdin = io.StringIO()
@@ -740,10 +767,151 @@ try:
     check("自动登记的 group / cmd 正确",
           all(e.group == "自动发现" and e.cmd.startswith("/fake/bin/")
               for e in ag.load_registry() if e.id in ("cursor-agent", "aider")))
+    rc, o = runcmd(["scan", "--json"])
+    check("全部登记后 scan --json 输出空数组",
+          rc == 0 and json.loads(o) == [], o[:300])
+
+    # 非交互 --register --yes：一次登记全部，并自动备份
+    Y_DIR, Y_REG = fresh_registry("ag-scan-yes-")
+    ag.REGISTRY = Y_REG
+    ag.sys.stdin = io.StringIO()
+    try:
+        rc, o, e = runcmd_err(["scan", "--register", "--yes"])
+    finally:
+        ag.sys.stdin = saved_stdin
+    reg = {x.id: x for x in ag.load_registry()}
+    backups = os.listdir(os.path.join(Y_DIR, "backups")) \
+        if os.path.isdir(os.path.join(Y_DIR, "backups")) else []
+    check("scan --register --yes 非交互批量登记",
+          rc == 0 and {"cursor-agent", "aider"} <= set(reg), (o + e)[:300])
+    check("--yes 自动补全元数据",
+          reg["cursor-agent"].name == "Cursor Agent"
+          and reg["cursor-agent"].group == "自动发现"
+          and "auto" in reg["cursor-agent"].tags
+          and "agent" in reg["cursor-agent"].alias
+          and reg["aider"].name == "Aider", str(reg["cursor-agent"].raw))
+    check("批量登记前备份了注册表",
+          any(f.startswith("registry.") for f in backups), str(backups))
+    shutil.rmtree(Y_DIR, ignore_errors=True)
+
+    # ag add <name>：按名字自动识别，重复调用不重复登记
+    A_DIR, A_REG = fresh_registry("ag-add-name-")
+    ag.REGISTRY = A_REG
+    ag.shutil = fake_shutil(**{"cursor-agent": "/fake/bin/cursor-agent",
+                               "aider": "/fake/bin/aider",
+                               "agy": "/fake/bin/agy"})
+    rc, o = runcmd(["add", "agy"])
+    reg = {x.id: x for x in ag.load_registry()}
+    check("ag add agy 自动识别并补全",
+          rc == 0 and "agy" in reg
+          and reg["agy"].name == "Antigravity CLI"
+          and reg["agy"].cmd == "/fake/bin/agy"
+          and "antigravity" in reg["agy"].alias
+          and reg["agy"].group == "原厂 CLI", (o + " " + str(reg.get("agy")))[:400])
+    rc, o = runcmd(["add", "agy"])
+    ids = [x.id for x in ag.load_registry()]
+    check("ag add 已登记的 agent 不重复写入",
+          rc == 0 and "已登记" in o and ids.count("agy") == 1, o[:300])
+    rc, o, e = runcmd_err(["add", "muse"])
+    check("未安装的 agent 明确报错",
+          rc != 0 and "没找到" in e, (o + e)[:300])
+    rc, o = runcmd(["add", "aider"])
+    reg = {x.id: x for x in ag.load_registry()}
+    check("ag add aider 自动识别", rc == 0 and "aider" in reg, o[:300])
+    rc, o = runcmd(["add", "--auto"])
+    check("ag add --auto 无事可做时正常退出", rc == 0, o[:300])
+
+    # 手动登记保持兼容
+    rc, o = runcmd(["add", "--id", "foo", "--cmd", "echo", "--desc", "hi",
+                    "--resume=--resume", "--group", "测试"])
+    foo = next((x for x in ag.load_registry() if x.id == "foo"), None)
+    check("ag add --id 手动登记仍然可用",
+          rc == 0 and foo is not None and foo.desc == "hi"
+          and foo.resume == ["--resume"] and foo.group == "测试", o[:300])
+
+    # 非 TTY 无参数：给出自动识别引导
+    ag.shutil = fake_shutil()
+    ag.sys.stdin = io.StringIO()
+    try:
+        rc, o, e = runcmd_err(["add"])
+    finally:
+        ag.sys.stdin = saved_stdin
+    check("非交互 ag add 报错提示自动识别用法",
+          rc != 0 and "非交互" in e and "ag add <name>" in e
+          and "scan --register --yes" in e, e[:300])
+
+    # TTY 无参数：自动发现候选列表
+    ag.shutil = fake_shutil(muse="/fake/bin/muse",
+                            goose="/fake/bin/goose")
+    rc, o, e = runcmd_err(["add"], stdin=TtyInput("a\n"))
+    ids = {x.id for x in ag.load_registry()}
+    check("TTY ag add 先列出发现项",
+          rc == 0 and "发现 2 个" in o and {"muse", "goose"} <= ids,
+          (o + e)[:400])
+    shutil.rmtree(A_DIR, ignore_errors=True)
 finally:
     ag.REGISTRY = saved_reg
-    ag.shutil.which = saved_which
+    ag.shutil = saved_shutil
+    ag.scan_dirs = saved_scan_dirs
     shutil.rmtree(SCAN_DIR, ignore_errors=True)
+
+say()
+say("14.8) 自动识别：目录扫描 / 别名去重 / 已登记过滤")
+SCAN_HOME = tempfile.mkdtemp(prefix="ag-scan-home-")
+def scan_touch(name, mode=0o755):
+    p = os.path.join(SCAN_HOME, name)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write("#!/bin/sh\nexit 0\n")
+    os.chmod(p, mode)
+    return p
+
+
+for _n in ("agy", "muse", "claude", "qwen", "cursor-agent", "node",
+           "helper.sh", ".hidden", "muse-bin-1.5.5-R11585.1", "notexec"):
+    scan_touch(_n, 0o644 if _n == "notexec" else 0o755)
+os.symlink(os.path.join(SCAN_HOME, "qwen"),
+           os.path.join(SCAN_HOME, "qwen-code"))
+os.symlink(os.path.join(SCAN_HOME, "cursor-agent"),
+           os.path.join(SCAN_HOME, "agent"))
+H_DIR, H_REG = fresh_registry(
+    "ag-scan-dedupe-", '[[agent]]\nid = "zzz"\ncmd = "echo"\n')
+saved_reg, saved_shutil, saved_scan_dirs = ag.REGISTRY, ag.shutil, ag.scan_dirs
+try:
+    ag.REGISTRY = H_REG
+    ag.shutil = fake_shutil()
+    ag.scan_dirs = lambda: [SCAN_HOME]
+    found = dict(ag.discover_agents(ag.load_registry()))
+    check("目录扫描只收已知 agent 且过滤噪音",
+          set(found) == {"agy", "muse", "claude", "qwen", "cursor-agent"},
+          str(sorted(found)))
+    check("规范名可执行文件优先于别名",
+          found.get("cursor-agent", "").endswith("/cursor-agent")
+          and found.get("qwen", "").endswith("/qwen"), str(found))
+    ag_entry = ag.auto_entry_for("agy", "/x/agy")
+    muse_entry = ag.auto_entry_for("muse", "/x/muse")
+    check("agy 元数据自动补全",
+          ag_entry.id == "agy" and ag_entry.name == "Antigravity CLI"
+          and "google" in ag_entry.tags and "antigravity" in ag_entry.alias
+          and ag_entry.group == "原厂 CLI", str(ag_entry.raw))
+    check("muse 元数据自动补全",
+          muse_entry.id == "muse" and muse_entry.name == "Muse Code"
+          and "muse" in muse_entry.tags and muse_entry.group == "原厂 CLI",
+          str(muse_entry.raw))
+
+    # 已登记的裸命令名 / 绝对路径 / 别名，都不应再次被发现
+    with open(H_REG, "w", encoding="utf-8") as f:
+        f.write('[[agent]]\nid = "muse"\ncmd = "muse"\n\n'
+                '[[agent]]\nid = "qw"\ncmd = "qwen"\nalias = ["qwen-code"]\n\n'
+                '[[agent]]\nid = "cc"\ncmd = "claude"\nalias = ["claude"]\n\n'
+                '[[agent]]\nid = "agy"\ncmd = "' + os.path.join(SCAN_HOME, "agy") + '"\n')
+    found = dict(ag.discover_agents(ag.load_registry()))
+    check("已登记（含裸 cmd / 绝对路径）不重复发现",
+          "muse" not in found and "qwen" not in found
+          and "claude" not in found and "agy" not in found, str(found))
+finally:
+    ag.REGISTRY, ag.shutil, ag.scan_dirs = saved_reg, saved_shutil, saved_scan_dirs
+    shutil.rmtree(H_DIR, ignore_errors=True)
+    shutil.rmtree(SCAN_HOME, ignore_errors=True)
 
 say()
 say("15) 批量升级：命令提取与执行")
